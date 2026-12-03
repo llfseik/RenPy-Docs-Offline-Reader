@@ -23,6 +23,7 @@ A Ren'Py documentation reader that works without an internet connection. It keep
 - **Page tabs** — a tab bar at the top lets you open multiple documentation pages like a browser and move between them quickly.
 - **Document switching** — switch between documents quickly, without the long loading times of online documentation.
 - **Favourites** — save documents and entries, with a dedicated search box to find them quickly.
+- **Quick jump** — paste an online documentation link and jump straight to the matching local page.
 
 
 ## Requirements
@@ -78,16 +79,14 @@ app/
 
 ## Data and privacy
 
-- Settings, tabs, favourites and download state are stored in `%LOCALAPPDATA%\RenPyDocs`.
-- Only public documentation pages are downloaded; no personal data is collected or uploaded, and there is no analytics or telemetry.
-- Documentation content remains the property of the Ren'Py project and the respective documentation sites; this tool only mirrors it for offline use. This is a third-party tool and is not affiliated with the Ren'Py project or the documentation sites.
+- Most user data is stored in `%LOCALAPPDATA%\RenPyDocs`.
+- This app only crawls and downloads content from public documentation pages; no personal data is collected or uploaded.
+- Documentation content remains the property of the Ren'Py project and the respective documentation sites. This is a third-party tool and is not affiliated with the Ren'Py project or the documentation sites.
 
 ## Known limitations
 
 - Windows 10/11 64-bit only; WebView2 is required.
-- The documentation mirror may lag behind the live site; the official pages are authoritative.
-- The app update check downloads and merges the new files, then restarts the app; it does not install silently.
-- Nightly documentation changes frequently, so a downloaded copy can go out of date quickly.
+- The documentation mirror may lag behind the live site; please refer to the official documentation.
 
 ## License
 

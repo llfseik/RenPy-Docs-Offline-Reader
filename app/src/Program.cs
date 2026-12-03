@@ -131,6 +131,9 @@ namespace RenPyDocs
         public bool AppUpdateDaily = true;
         public string AppUpdateUrl = "";
         public bool ClearTabsOnExit = false;
+        // search hits open in a tab of their own; off means the search tab
+        // itself shows the hit (back returns to the results)
+        public bool SearchOpenTab = true;
         // per-document download path: "python" (detached crawler) or
         // "browser" (the hidden WebView2). Missing entries use sensible
         // defaults; the Chinese hosts default to the browser because their
@@ -196,6 +199,7 @@ namespace RenPyDocs
                             break;
                         case "app-update-url": s.AppUpdateUrl = val; break;
                         case "clear-tabs": s.ClearTabsOnExit = val == "1"; break;
+                        case "search-open-tab": s.SearchOpenTab = val == "1"; break;
                     }
                 }
             }
@@ -229,6 +233,7 @@ namespace RenPyDocs
                 sb.Append("app-update-daily=").Append(AppUpdateDaily ? "1" : "0").Append(nl);
                 sb.Append("app-update-url=").Append(AppUpdateUrl).Append(nl);
                 sb.Append("clear-tabs=").Append(ClearTabsOnExit ? "1" : "0").Append(nl);
+                sb.Append("search-open-tab=").Append(SearchOpenTab ? "1" : "0").Append(nl);
                 foreach (KeyValuePair<string, string> pair in DocDownloadMethods)
                 {
                     if (string.IsNullOrEmpty(pair.Key) ||
@@ -411,11 +416,11 @@ namespace RenPyDocs
 
                     if (message == "rp-check-update")
                     {
-                        if (CurrentDocId == "zh-CN") CheckForUpdates(true);
+                        if (CurrentDocId == "zh-CN") CheckForUpdates(true, true);
                         else
                         {
                             string docId = CurrentDocId;
-                            BeginInvoke((Action)(() => { if (!IsDisposed) CheckDocUpdate(docId, true); }));
+                            BeginInvoke((Action)(() => { if (!IsDisposed) CheckDocUpdate(docId, true, true); }));
                         }
                     }
                     else if (message == "rp-open-settings")
@@ -458,6 +463,7 @@ namespace RenPyDocs
                                     " doc-update=" + settings.DocUpdateOnStart +
                                     " app-update=" + settings.AppUpdateOnStart +
                                     " clear-tabs=" + settings.ClearTabsOnExit +
+                                    " search-open-tab=" + settings.SearchOpenTab +
                                     " search-history-max=" + settings.SearchHistoryMax +
                                     " app-url=" + settings.AppUpdateUrl);
                                 bool languageChanged = Lang.Id != oldLanguage;
@@ -474,7 +480,70 @@ namespace RenPyDocs
                     else if (message.StartsWith("rp-open-tab\n", StringComparison.Ordinal))
                     {
                         string[] parts = message.Split('\n');
-                        if (parts.Length >= 3) OpenSearchHit(parts[2], parts[1]);
+                        if (parts.Length >= 3)
+                            OpenSearchHit(parts[2], parts[1],
+                                          parts.Length >= 4 ? parts[3] : null);
+                    }
+                    else if (message.StartsWith("rp-search-url\n", StringComparison.Ordinal))
+                    {
+                        string[] parts = message.Split('\n');
+                        if (parts.Length >= 2)
+                        {
+                            string url = parts[1];
+                            bool push = parts.Length >= 3 && parts[2].Trim() == "1";
+                            BeginInvoke((Action)(() =>
+                            {
+                                if (!IsDisposed) UpdateSearchUrl(url, push);
+                            }));
+                        }
+                    }
+                    else if (message.StartsWith("rp-link-check\n", StringComparison.Ordinal))
+                    {
+                        string[] parts = message.Split(new char[] { '\n' }, 3);
+                        int seq;
+                        if (parts.Length >= 3 && int.TryParse(parts[1].Trim(), out seq))
+                        {
+                            Doc linkDoc;
+                            string linkUrl;
+                            string state = "bad";
+                            try
+                            {
+                                if (TryMapDocLink(parts[2], out linkDoc, out linkUrl))
+                                    state = linkUrl.Length > 0 ? "ok" : "nodl";
+                            }
+                            catch (Exception) { state = "bad"; }
+
+                            CoreWebView2 owner = core;
+                            string reply = state;
+                            BeginInvoke((Action)(() =>
+                            {
+                                if (IsDisposed) return;
+                                try
+                                {
+                                    owner.ExecuteScriptAsync(
+                                        "window.__rpLinkStatus&&window.__rpLinkStatus(" +
+                                        seq.ToString() + "," + JsString(reply) + ")");
+                                }
+                                catch (Exception) { }
+                            }));
+                        }
+                    }
+                    else if (message.StartsWith("rp-open-link\n", StringComparison.Ordinal))
+                    {
+                        string link = message.Substring("rp-open-link\n".Length).Trim();
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (IsDisposed) return;
+                            try
+                            {
+                                Doc target;
+                                string localUrl;
+                                if (TryMapDocLink(link, out target, out localUrl) &&
+                                    localUrl.Length > 0)
+                                    OpenDocLink(target, localUrl);
+                            }
+                            catch (Exception) { }
+                        }));
                     }
                     else if (message.StartsWith("rp-title\n", StringComparison.Ordinal))
                     {
@@ -829,16 +898,281 @@ namespace RenPyDocs
             StartTab(url, null, false);
         }
 
-        // a search hit: open it in its own tab, labelled with the entry name
-        private void OpenSearchHit(string url, string title)
-        {
-            StartTab(url, title, true);
-        }
-
-        private async void StartTab(string url, string title, bool jumpToAnchor)
+        // a search hit: open it in its own tab, labelled with the entry name —
+        // or, when the "search opens a tab" switch is off, inside the tab that
+        // ran the search, so back returns to the results
+        private void OpenSearchHit(string url, string title, string openerUrl)
         {
             TabInfo previous = Current();
-            if (previous != null) await SavePosition(previous);
+            bool fromSearch = previous != null && IsSearchUrl(openerUrl);
+
+            // keep the search tab's current query even if the async
+            // rp-search-url message has not been delivered yet
+            if (fromSearch)
+            {
+                previous.Url = openerUrl;
+                if (previous.History.Count == 0)
+                    previous.History.Add(openerUrl);
+                else if (!SameUrl(previous.History[previous.History.Count - 1], openerUrl))
+                {
+                    previous.History.Add(openerUrl);
+                    previous.Forward.Clear();
+                }
+            }
+
+            if (settings.SearchOpenTab || !fromSearch)
+            {
+                StartTab(url, title, true);
+                return;
+            }
+
+            // in place: a plain page load counts as an in-tab navigation, so
+            // the hit lands on this tab's own history and back shows the
+            // results again
+            pendingTitle = string.IsNullOrEmpty(title) ? null : title;
+            reopen.Clear();
+            try
+            {
+                CoreWebView2 core = web.CoreWebView2;
+                if (core != null) core.Navigate(url);
+            }
+            catch (Exception) { }
+        }
+
+        // Maps a link to the local mirror. Only the part after the site's
+        // domain matters, so "zh-CN/displayables.html" and
+        // "current-8/doc/quickstart.html" are accepted just like the whole
+        // online URL. A host, when the input carries one, is only used to
+        // tell apart documents that share the same path (en and ja both
+        // live under /doc/html/). The local mirror uses site/<doc id>/<path>;
+        // an empty localUrl means the document is known but not downloaded.
+        private bool TryMapDocLink(string input, out Doc doc, out string localUrl)
+        {
+            doc = null;
+            localUrl = "";
+
+            string raw = (input ?? "").Trim();
+            if (raw.Length == 0) return false;
+
+            string host = "";
+            string path;
+            string fragment;
+
+            string absolute = raw;
+            bool hasScheme = raw.IndexOf("://", StringComparison.Ordinal) >= 0;
+            if (raw.StartsWith("//", StringComparison.Ordinal))
+                absolute = "https:" + raw;
+            else if (!hasScheme && LooksLikeHost(raw))
+                absolute = "https://" + raw;
+
+            if (absolute.IndexOf("://", StringComparison.Ordinal) >= 0)
+            {
+                Uri uri;
+                if (!Uri.TryCreate(absolute, UriKind.Absolute, out uri) ||
+                    (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                    return false;
+                host = uri.Host;
+                path = uri.AbsolutePath;
+                fragment = uri.Fragment;
+            }
+            else
+            {
+                int hash = absolute.IndexOf('#');
+                if (hash >= 0)
+                {
+                    fragment = absolute.Substring(hash);
+                    absolute = absolute.Substring(0, hash);
+                }
+                else fragment = "";
+                int query = absolute.IndexOf('?');
+                if (query >= 0) absolute = absolute.Substring(0, query);
+                path = absolute;
+            }
+
+            if (path.Length == 0) path = "/";
+            if (!path.StartsWith("/", StringComparison.Ordinal)) path = "/" + path;
+
+            for (int pass = 0; pass < 2; pass++)
+            {
+                // the first pass is limited to the pasted host, the second
+                // ignores it and matches the path alone
+                if (pass == 1 && host.Length == 0) break;
+
+                for (int i = 0; i < docs.Count; i++)
+                {
+                    Doc candidate = docs[i];
+                    if (string.IsNullOrEmpty(candidate.Site)) continue;
+
+                    Uri site;
+                    if (!Uri.TryCreate(candidate.Site, UriKind.Absolute, out site))
+                        continue;
+
+                    bool sameHost = string.Equals(host, site.Host,
+                                                  StringComparison.OrdinalIgnoreCase);
+                    if (host.Length > 0 && (pass == 0) != sameHost)
+                        continue;
+
+                    string sitePath = site.AbsolutePath;
+                    if (sitePath.Length == 0) sitePath = "/";
+                    if (!sitePath.StartsWith("/", StringComparison.Ordinal))
+                        sitePath = "/" + sitePath;
+                    sitePath = sitePath.TrimEnd('/');
+
+                    string rel;
+                    if (string.Equals(path.TrimEnd('/'), sitePath,
+                                      StringComparison.OrdinalIgnoreCase))
+                        rel = "";
+                    else if (path.StartsWith(sitePath + "/",
+                                             StringComparison.OrdinalIgnoreCase))
+                        rel = path.Substring(sitePath.Length + 1);
+                    else
+                        continue;
+
+                    try { rel = Uri.UnescapeDataString(rel); }
+                    catch (Exception) { return false; }
+                    rel = rel.Replace('\\', '/').TrimStart('/');
+                    if (rel.Length == 0 || rel.EndsWith("/", StringComparison.Ordinal))
+                        rel += "index.html";
+
+                    string[] segments = rel.Split('/');
+                    for (int s = 0; s < segments.Length; s++)
+                        if (segments[s] == ".." || segments[s] == ".") return false;
+
+                    string ext = Path.GetExtension(rel);
+                    if (!string.Equals(ext, ".html", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(ext, ".htm", StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    // these are the app's own generated helper pages, not pages of
+                    // the online documentation
+                    string name = Path.GetFileName(rel);
+                    if (string.Equals(name, "search.html", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(name, "favorites.html", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(name, "picker.html", StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    string docRoot = Path.Combine(root, candidate.Id);
+                    if (!File.Exists(Path.Combine(docRoot, "index.html")))
+                    {
+                        doc = candidate;
+                        return true;
+                    }
+
+                    string fullDocRoot;
+                    string file;
+                    try
+                    {
+                        fullDocRoot = Path.GetFullPath(docRoot);
+                        file = Path.GetFullPath(Path.Combine(
+                            fullDocRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
+                    }
+                    catch (Exception) { return false; }
+
+                    string fullPrefix = fullDocRoot.TrimEnd(
+                        Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                        Path.DirectorySeparatorChar;
+                    if (!file.StartsWith(fullPrefix, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    if (!File.Exists(file)) return false;
+
+                    try
+                    {
+                        Uri localBase = new Uri("https://" + Host + "/");
+                        Uri local = new Uri(localBase, "/" + candidate.Id + "/" + rel);
+                        localUrl = local.AbsoluteUri + fragment;
+                    }
+                    catch (Exception) { return false; }
+                    doc = candidate;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // true when the first path segment looks like a host name, so a
+        // pasted "doc.renpy.cn/zh-CN/..." is still read as a full address
+        private static bool LooksLikeHost(string value)
+        {
+            int stop = value.IndexOfAny(new char[] { '/', '?', '#' });
+            string first = stop >= 0 ? value.Substring(0, stop) : value;
+            if (first.Length == 0 || first.IndexOf('.') < 0) return false;
+            for (int i = 0; i < first.Length; i++)
+            {
+                char c = first[i];
+                if (!(char.IsLetterOrDigit(c) || c == '.' || c == '-' || c == '_'))
+                    return false;
+            }
+            return true;
+        }
+
+        // The link box uses one document's tab set at a time. When the target
+        // is another document, save the current set, load the target set and
+        // open the page without first navigating to that document's home.
+        private void OpenDocLink(Doc target, string localUrl)
+        {
+            if (target == null || string.IsNullOrEmpty(localUrl)) return;
+
+            if (!string.Equals(target.Id, CurrentDocId, StringComparison.OrdinalIgnoreCase))
+            {
+                SaveTabs();
+                CurrentDocId = target.Id;
+                try { File.WriteAllText(DocFile, CurrentDocId); } catch (Exception) { }
+
+                reopen.Clear();
+                tabs.Tabs.Clear();
+                tabs.Active = -1;
+                if (!LoadTabs())
+                {
+                    TabInfo home = new TabInfo();
+                    home.Url = HomeUrl;
+                    home.Title = HomeTitle();
+                    tabs.Tabs.Add(home);
+                    tabs.Active = 0;
+                }
+                tabs.Invalidate();
+                StartTab(localUrl, null, true, false);
+            }
+            else
+            {
+                StartTab(localUrl, null, true);
+            }
+        }
+
+        private static bool IsSearchUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            return string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(uri.Host, Host, StringComparison.OrdinalIgnoreCase) &&
+                   uri.AbsolutePath.EndsWith("/search.html", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // same-document query updates do not fire NavigationCompleted; update
+        // the tab's URL and, when the query settles, its back/forward trail
+        private void UpdateSearchUrl(string url, bool push)
+        {
+            TabInfo tab = Current();
+            if (tab == null || !IsSearchUrl(url)) return;
+            if (tab.Url.Length > 0 && !IsSearchUrl(tab.Url)) return;
+            tab.Url = url;
+            if (push)
+            {
+                if (tab.History.Count == 0) tab.History.Add(url);
+                else if (!SameUrl(tab.History[tab.History.Count - 1], url))
+                {
+                    tab.History.Add(url);
+                    tab.Forward.Clear();
+                }
+            }
+            tabs.Invalidate();
+            PushNavState();
+        }
+
+        private async void StartTab(string url, string title, bool jumpToAnchor,
+                                    bool savePosition = true)
+        {
+            TabInfo previous = savePosition ? Current() : null;
+            if (savePosition && previous != null) await SavePosition(previous);
 
             TabInfo tab = null;
             if (jumpToAnchor)
@@ -949,6 +1283,18 @@ namespace RenPyDocs
         {
             TabInfo tab = Current();
             if (tab == null) return;
+
+            // a live search query updates the URL without committing a new
+            // history entry yet: back should go to the last committed query,
+            // not skip it
+            if (IsSearchUrl(tab.Url) && tab.History.Count > 0 &&
+                !SameUrl(tab.Url, tab.History[tab.History.Count - 1]))
+            {
+                tab.Forward.Add(tab.Url);
+                Navigate(tab, tab.History[tab.History.Count - 1]);
+                PushNavState();
+                return;
+            }
 
             if (tab.History.Count > 1)
             {
@@ -1808,6 +2154,7 @@ namespace RenPyDocs
                 SiteUpdater updater = new SiteUpdater(
                     AppDomain.CurrentDomain.BaseDirectory, id, doc.Site, report, cts.Token,
                     form.SetFinalizing, tick);
+                updater.Interactive = true;
                 await updater.RunAsync();
 
                 LoadDocs();
@@ -2145,6 +2492,7 @@ namespace RenPyDocs
                 SiteUpdater updater = new SiteUpdater(
                     AppDomain.CurrentDomain.BaseDirectory, progress.Report,
                     cts.Token, progress.SetFinalizing);
+                updater.Interactive = true;
                 await updater.RunAsync();
                 Log("update: done");
 
@@ -2206,7 +2554,7 @@ namespace RenPyDocs
             return m.Success ? m.Value : (v ?? "").Trim();
         }
 
-        private async void CheckDocUpdate(string id, bool manual)
+        private async void CheckDocUpdate(string id, bool manual, bool interactive)
         {
             Doc d = FindDoc(id);
             if (d == null) return;
@@ -2238,7 +2586,7 @@ namespace RenPyDocs
                         delegate(string text, int pct)
                         {
                             if (busy != null) busy.Report(text, pct);
-                        });
+                        }, interactive);
 
                 if (busy != null)
                     busy.Report(Lang.T("正在比较版本…", "正在比較版本…",
@@ -2336,8 +2684,8 @@ namespace RenPyDocs
                 MarkCheckedToday();
             }
             Log("check: startup (" + id + ")");
-            if (id == "zh-CN") CheckForUpdates(true);
-            else CheckDocUpdate(id, true);
+            if (id == "zh-CN") CheckForUpdates(true, false);
+            else CheckDocUpdate(id, true, false);
         }
 
         // App update first, then the document check: when both have updates,
@@ -2470,7 +2818,7 @@ namespace RenPyDocs
             Logs.Write(message);
         }
 
-        private async void CheckForUpdates(bool manual)
+        private async void CheckForUpdates(bool manual, bool interactive)
         {
             if (manual && checkBusy) return;
             if (manual) checkBusy = true;
@@ -2512,7 +2860,7 @@ namespace RenPyDocs
                     };
                 }
 
-                RemoteInfo remote = await FetchSiteInfoAsync(DocsRoot, progress);
+                RemoteInfo remote = await FetchSiteInfoAsync(DocsRoot, progress, interactive);
                 string remoteVersion = remote.Version;
 
                 Log("check: local version=" + localVersion + " build=" + Stamp(localBuild));
@@ -2931,13 +3279,15 @@ namespace RenPyDocs
         private static DateTime? ParseStamp(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
-            DateTime when;
-            if (DateTime.TryParse(text,
-                                  System.Globalization.CultureInfo.InvariantCulture,
-                                  System.Globalization.DateTimeStyles.AdjustToUniversal |
-                                  System.Globalization.DateTimeStyles.AssumeUniversal,
-                                  out when))
-                return when;
+            // build.txt is ISO-8601, Last-Modified is RFC 1123; DateTimeOffset
+            // understands both, including the "GMT" suffix.
+            DateTimeOffset when;
+            if (DateTimeOffset.TryParse(text.Trim(),
+                                        System.Globalization.CultureInfo.InvariantCulture,
+                                        System.Globalization.DateTimeStyles.AssumeUniversal |
+                                        System.Globalization.DateTimeStyles.AdjustToUniversal,
+                                        out when))
+                return when.UtcDateTime;
             return null;
         }
 
@@ -2979,25 +3329,43 @@ namespace RenPyDocs
         // the Sphinx options file, and that file is years stale on
         // doc.renpy.cn — hence the host check before trusting it.
         private static async Task<RemoteInfo> FetchSiteInfoAsync(string site,
-                                                                  Action<string, int> report)
+                                                                  Action<string, int> report,
+                                                                  bool interactive)
         {
             RemoteInfo info = new RemoteInfo();
             if (string.IsNullOrEmpty(site)) return info;
             string root = site.EndsWith("/") ? site : site + "/";
+            bool blocked = false;
 
             if (report != null) report(Lang.T("正在连接文档站…", "正在連線文件站…",
                                               "Connecting to the docs site…",
                                               "ドキュメントサイトに接続中…"), 8);
-            try
+
+            // Two quick attempts for an ordinary network hiccup. A WAF block
+            // (468/403/429/503) is not retried here; it goes to the browser.
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (report != null) report(Lang.T("正在读取线上版本…", "正在讀取線上版本…",
-                                                  "Reading the online version…",
-                                                  "オンラインバージョンを読み取り中…"), 20);
-                using (HttpClient http = NewHttp(8))
-                using (HttpResponseMessage response = await http.GetAsync(root + "index.html"))
+                try
                 {
-                    if (response.IsSuccessStatusCode)
+                    if (report != null) report(Lang.T("正在读取线上版本…", "正在讀取線上版本…",
+                                                      "Reading the online version…",
+                                                      "オンラインバージョンを読み取り中…"), 20);
+                    using (HttpClient http = NewHttp(8))
+                    using (HttpResponseMessage response = await http.GetAsync(root + "index.html"))
                     {
+                        if (response.StatusCode == (HttpStatusCode)468 ||
+                            response.StatusCode == HttpStatusCode.Forbidden ||
+                            response.StatusCode == (HttpStatusCode)429 ||
+                            response.StatusCode == HttpStatusCode.ServiceUnavailable)
+                        {
+                            blocked = true;
+                            Log("check: index page blocked (" + (int)response.StatusCode + ")");
+                            break;
+                        }
+
+                        if (!response.IsSuccessStatusCode) continue;
+
+                        blocked = false;
                         string html = await response.Content.ReadAsStringAsync();
                         string version = ParseSiteVersion(html);
                         if (version.Length > 0)
@@ -3006,39 +3374,74 @@ namespace RenPyDocs
                             if (response.Content.Headers.LastModified.HasValue)
                                 info.Build = response.Content.Headers.LastModified.Value.UtcDateTime;
                         }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("check: index page failed: " + ex.Message);
-            }
-
-            if (!info.Build.HasValue)
-            {
-                if (report != null) report(Lang.T("正在获取构建时间…", "正在取得建置時間…",
-                                                  "Getting the build time…",
-                                                  "ビルド日時を取得中…"), 52);
-                info.Build = await FetchBuildAsync(root);
-            }
-
-            if (info.Version.Length == 0 && site.IndexOf("doc.renpy.cn") < 0)
-            {
-                if (report != null) report(Lang.T("正在读取版本文件…", "正在讀取版本檔案…",
-                                                  "Reading the version file…",
-                                                  "バージョンファイルを読み取り中…"), 78);
-                try
-                {
-                    using (HttpClient http = NewHttp(8))
-                    {
-                        string js = await http.GetStringAsync(
-                            root + "_static/documentation_options.js");
-                        info.Version = ParseVersion(js);
+                        break;
                     }
                 }
                 catch (Exception ex)
                 {
-                    Log("check: options file failed: " + ex.Message);
+                    blocked = true;
+                    Log("check: index page failed: " + ex.Message);
+                }
+
+                if (attempt == 0) await Task.Delay(400);
+            }
+
+            if (!blocked)
+            {
+                if (!info.Build.HasValue)
+                {
+                    if (report != null) report(Lang.T("正在获取构建时间…", "正在取得建置時間…",
+                                                      "Getting the build time…",
+                                                      "ビルド日時を取得中…"), 52);
+                    info.Build = await FetchBuildAsync(root);
+                }
+
+                if (info.Version.Length == 0 && site.IndexOf("doc.renpy.cn") < 0)
+                {
+                    if (report != null) report(Lang.T("正在读取版本文件…", "正在讀取版本檔案…",
+                                                      "Reading the version file…",
+                                                      "バージョンファイルを読み取り中…"), 78);
+                    try
+                    {
+                        using (HttpClient http = NewHttp(8))
+                        {
+                            string js = await http.GetStringAsync(
+                                root + "_static/documentation_options.js");
+                            info.Version = ParseVersion(js);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("check: options file failed: " + ex.Message);
+                    }
+                }
+            }
+
+            // The docs site's WAF answers plain HTTP with a browser challenge.
+            // A real browser session passes it, so this second way is tried
+            // before telling the user the connection failed.
+            if (info.Version.Length == 0)
+            {
+                try
+                {
+                    BrowserSiteInfo browser = await SiteUpdater.ProbeSiteInfoAsync(
+                        root, interactive, report);
+                    if (browser != null)
+                    {
+                        string version = ParseSiteVersion(browser.Html);
+                        if (version.Length > 0) info.Version = version;
+                        if (!info.Build.HasValue)
+                            info.Build = ParseStamp(browser.LastModified);
+                        if (info.Version.Length == 0 &&
+                            site.IndexOf("doc.renpy.cn") < 0)
+                            info.Version = ParseVersion(browser.OptionsJs);
+                    }
+                    Log("check: browser fallback version=" + info.Version +
+                        " build=" + Stamp(info.Build));
+                }
+                catch (Exception ex)
+                {
+                    Log("check: browser fallback failed: " + ex.Message);
                 }
             }
 
@@ -3055,38 +3458,69 @@ namespace RenPyDocs
             string[] urls = new string[] { root + "searchindex.js", root + "index.html" };
             foreach (string url in urls)
             {
-                DateTime? stamp = await ProbeBuildAsync(url, HttpMethod.Head);
-                if (stamp.HasValue) return stamp;
-            }
-            // an edge that answers HEAD without headers can still answer GET
-            foreach (string url in urls)
-            {
-                DateTime? stamp = await ProbeBuildAsync(url, HttpMethod.Get);
+                DateTime? stamp = await ProbeBuildAsync(url);
                 if (stamp.HasValue) return stamp;
             }
             return null;
         }
 
-        private static async Task<DateTime?> ProbeBuildAsync(string url, HttpMethod method)
+        // A challenge page can answer 200 and still carry a Last-Modified
+        // header, so only trust the header when the first bytes look like the
+        // real Sphinx file.
+        private static async Task<DateTime?> ProbeBuildAsync(string url)
         {
             try
             {
                 using (HttpClient http = NewHttp(6))
-                using (HttpRequestMessage request = new HttpRequestMessage(method, url))
-                using (HttpResponseMessage response = await http.SendAsync(
-                    request, HttpCompletionOption.ResponseHeadersRead))
+                using (HttpResponseMessage response = await http.GetAsync(
+                    url, HttpCompletionOption.ResponseHeadersRead))
                 {
                     if (!response.IsSuccessStatusCode) return null;
-                    if (response.Content != null &&
-                        response.Content.Headers.LastModified.HasValue)
-                        return response.Content.Headers.LastModified.Value.UtcDateTime;
+                    if (response.Content == null ||
+                        !response.Content.Headers.LastModified.HasValue)
+                        return null;
+
+                    bool real = await LooksLikeSiteFileAsync(url, response);
+                    if (!real) return null;
+                    return response.Content.Headers.LastModified.Value.UtcDateTime;
                 }
             }
             catch (Exception ex)
             {
-                Log("check: build time " + method + " " + url + " failed: " + ex.Message);
+                Log("check: build time " + url + " failed: " + ex.Message);
             }
             return null;
+        }
+
+        private static async Task<bool> LooksLikeSiteFileAsync(
+            string url, HttpResponseMessage response)
+        {
+            try
+            {
+                using (Stream stream = await response.Content.ReadAsStreamAsync())
+                {
+                    byte[] buffer = new byte[8192];
+                    int read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                    if (read <= 0) return false;
+
+                    string text = System.Text.Encoding.UTF8.GetString(buffer, 0, read);
+                    if (url.EndsWith("searchindex.js", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return text.IndexOf("\"docnames\"", StringComparison.Ordinal) >= 0 ||
+                               text.IndexOf("Search.setIndex", StringComparison.Ordinal) >= 0;
+                    }
+
+                    if (text.IndexOf("safeline", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        text.IndexOf("slg-title", StringComparison.Ordinal) >= 0 ||
+                        text.IndexOf("安全检测", StringComparison.Ordinal) >= 0)
+                        return false;
+
+                    return text.IndexOf("Ren'Py", StringComparison.Ordinal) >= 0 ||
+                           text.IndexOf("Ren&#39;Py", StringComparison.Ordinal) >= 0 ||
+                           text.IndexOf("Ren\u2019Py", StringComparison.Ordinal) >= 0;
+                }
+            }
+            catch (Exception) { return false; }
         }
 
         private string ReadDocVersion(string id)
@@ -3302,6 +3736,7 @@ namespace RenPyDocs
         private readonly CheckBox appDaily;
         private readonly TrackBar searchMax;
         private readonly CheckBox clearTabs;
+        private readonly CheckBox searchTab;
         private readonly string[] docIds;
         private readonly string[] docNames;
         private readonly Dictionary<string, string> downloadMethods;
@@ -3326,7 +3761,7 @@ namespace RenPyDocs
             ShowInTaskbar = false;
             BackColor = Color.White;
             Font = Lang.UiFont(10F);
-            ClientSize = new Size(660, 773);
+            ClientSize = new Size(660, 849);
 
             Label title = new Label();
             title.Text = Text;
@@ -3364,8 +3799,16 @@ namespace RenPyDocs
                                      "終了時にすべてのタブを閉じる"), 300);
             clearTabs.Checked = current.ClearTabsOnExit;
 
+            Section(Lang.T("搜索打开标签", "搜尋開啟標籤",
+                           "Search results", "検索結果の開き方"), 348);
+            searchTab = Check(Lang.T("点击搜索内容时打开新标签页",
+                                     "點擊搜尋內容時開啟新標籤頁",
+                                     "Open a search result in a new tab",
+                                     "検索結果を新しいタブで開く"), 376);
+            searchTab.Checked = current.SearchOpenTab;
+
             Section(Lang.T("搜索记录数量", "搜尋記錄數量",
-                           "Search history", "検索履歴の件数"), 348);
+                           "Search history", "検索履歴の件数"), 424);
             searchMax = new TrackBar();
             searchMax.Minimum = 0;
             searchMax.Maximum = 10;
@@ -3374,7 +3817,7 @@ namespace RenPyDocs
             searchMax.LargeChange = 1;
             searchMax.AutoSize = false;
             searchMax.Size = new Size(400, 45);
-            searchMax.Location = new Point(36, 376);
+            searchMax.Location = new Point(36, 452);
             int initialHistory = Math.Max(0, Math.Min(10, current.SearchHistoryMax));
             searchMax.Value = initialHistory;
             Controls.Add(searchMax);
@@ -3382,7 +3825,7 @@ namespace RenPyDocs
             historyValue.Text = initialHistory.ToString();
             historyValue.Font = Lang.UiFont(11.5F);
             historyValue.AutoSize = true;
-            historyValue.Location = new Point(456, 386);
+            historyValue.Location = new Point(456, 462);
             Controls.Add(historyValue);
             searchMax.ValueChanged += delegate
             {
@@ -3391,13 +3834,13 @@ namespace RenPyDocs
 
             Section(Lang.T("文档下载方法", "文件下載方法",
                            "Document download method",
-                           "文書のダウンロード方法"), 427);
+                           "文書のダウンロード方法"), 503);
             Button configureDownloads = new Button();
             configureDownloads.Text = Lang.T("点击配置", "點擊配置",
                                              "Configure…", "設定…");
             configureDownloads.Font = Lang.UiFont(10.5F);
             configureDownloads.Size = new Size(160, 30);
-            configureDownloads.Location = new Point(36, 455);
+            configureDownloads.Location = new Point(36, 531);
             configureDownloads.Click += delegate
             {
                 using (DownloadMethodsDialog dlg = new DownloadMethodsDialog(
@@ -3415,21 +3858,21 @@ namespace RenPyDocs
             Controls.Add(configureDownloads);
 
             Section(Lang.T("软件更新检查", "軟體更新檢查",
-                           "App updates", "アプリの更新確認"), 513);
+                           "App updates", "アプリの更新確認"), 589);
             appUrl = new TextBox();
             appUrl.Font = Lang.UiFont(11F);
             appUrl.Size = new Size(588, 30);
-            appUrl.Location = new Point(36, 541);
+            appUrl.Location = new Point(36, 617);
             appUrl.Text = current.AppUpdateUrl;
             Controls.Add(appUrl);
 
             appUpdate = Check(Lang.T("启动时检查软件更新", "啟動時檢查軟體更新",
                                      "Check for app updates at startup",
-                                     "起動時にアプリの更新を確認する"), 579);
+                                     "起動時にアプリの更新を確認する"), 655);
             appUpdate.Checked = current.AppUpdateOnStart;
             appDaily = Check(Lang.T("每天最多检查一次", "每天最多檢查一次",
                                     "Check at most once a day",
-                                    "チェックは 1 日 1 回まで"), 607);
+                                    "チェックは 1 日 1 回まで"), 683);
             appDaily.Checked = current.AppUpdateDaily;
 
             Button appCheck = new Button();
@@ -3437,7 +3880,7 @@ namespace RenPyDocs
                                    "Check now", "今すぐ確認");
             appCheck.Font = Lang.UiFont(10.5F);
             appCheck.Size = new Size(160, 30);
-            appCheck.Location = new Point(36, 643);
+            appCheck.Location = new Point(36, 719);
             appCheck.Click += async delegate
             {
                 if (!appCheck.Enabled) return;
@@ -3467,7 +3910,7 @@ namespace RenPyDocs
             cancel.Font = Lang.UiFont(11F);
             cancel.Size = new Size(124, 44);
             cancel.DialogResult = DialogResult.Cancel;
-            cancel.Location = new Point(ClientSize.Width - 316, 699);
+            cancel.Location = new Point(ClientSize.Width - 316, 775);
             Controls.Add(cancel);
 
             Button save = new Button();
@@ -3475,7 +3918,7 @@ namespace RenPyDocs
             save.Font = Lang.UiFont(11F);
             save.Size = new Size(124, 44);
             save.DialogResult = DialogResult.OK;
-            save.Location = new Point(ClientSize.Width - 172, 699);
+            save.Location = new Point(ClientSize.Width - 172, 775);
             save.Click += delegate { Result = Collect(); };
             Controls.Add(save);
 
@@ -3523,6 +3966,7 @@ namespace RenPyDocs
             s.AppUpdateUrl = appUrl.Text.Trim();
             s.SearchHistoryMax = searchMax.Value;
             s.ClearTabsOnExit = clearTabs.Checked;
+            s.SearchOpenTab = searchTab.Checked;
             foreach (KeyValuePair<string, string> pair in downloadMethods)
                 s.DocDownloadMethods[pair.Key] = pair.Value;
             return s;
@@ -4174,11 +4618,17 @@ namespace RenPyDocs
             base.OnShown(e);
             try
             {
-                string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                    "site", "zh-CN", "_static", "documentation_options.js");
-                string local = File.Exists(file)
-                    ? Regex.Match(File.ReadAllText(file), "VERSION\\s*:\\s*'([^']+)'").Groups[1].Value
-                    : "";
+                string docDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "site", "zh-CN");
+                string vfile = Path.Combine(docDir, "version.txt");
+                string local = File.Exists(vfile) ? File.ReadAllText(vfile).Trim() : "";
+                if (local.Length == 0)
+                {
+                    string file = Path.Combine(docDir, "_static", "documentation_options.js");
+                    local = File.Exists(file)
+                        ? Regex.Match(File.ReadAllText(file), "VERSION\\s*:\\s*'([^']+)'").Groups[1].Value
+                        : "";
+                }
 
                 string remote = await SiteUpdater.ProbeVersionAsync();
                 Logs.Write("check-only: local=" + local + " remote=" + remote);

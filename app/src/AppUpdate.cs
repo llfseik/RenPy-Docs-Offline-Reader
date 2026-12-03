@@ -35,7 +35,7 @@ namespace RenPyDocs
     public static class AppUpdater
     {
         // Bump this for every published build; the GitHub tag is compared to it.
-        public const string CurrentVersion = "1.0.2";
+        public const string CurrentVersion = "1.0.3";
         public const string DefaultUrl =
             "https://github.com/llfseik/RenPy-Docs-Offline-Reader";
 

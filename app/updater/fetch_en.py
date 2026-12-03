@@ -38,6 +38,14 @@ _last_request = [0.0]
 
 BINARY_EXT = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".eot")
 
+# 腾讯 EdgeOne 的图形验证页（2026-11 起 doc.renpy.cn 会返回）
+CAPTCHA_MARKERS = (
+    b"Security Verification",
+    b"TencentEOCaptchaWidget",
+    b"Protected by Tencent Cloud EdgeOne",
+    b"EO-Bot-Captcha-Token",
+)
+
 
 class BlockedError(Exception):
     """The site answered with its browser check instead of the documents."""
@@ -53,7 +61,13 @@ def throttle():
 
 def looks_like_challenge(data):
     head = data[:400].lstrip()
-    return head.startswith(b"<script>") and b"_0x" in data[:400]
+    if head.startswith(b"<script>") and b"_0x" in data[:400]:
+        return True
+    # 2026-11: the site escalated to a Tencent EdgeOne captcha page. It is
+    # ordinary HTML, so the "<script>_0x" test above misses it; recognise the
+    # page itself instead of mirroring it as a document.
+    probe = data[:4000]
+    return any(marker in probe for marker in CAPTCHA_MARKERS)
 
 
 def looks_like_html(data):

@@ -153,6 +153,7 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
 <script src="search-index.js"></script>
 <script>
 (function () {
+  var DOC_ID = window.RP_DOC_ID || 'zh-CN';
   var DATA = window.RENPY_SEARCH_INDEX || { docs: [] };
   var docs = DATA.docs.map(function (d) {
     return {
@@ -200,7 +201,7 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
     b.textContent = label;
     b.onclick = function () {
       clearTimeout(timer);
-      update(label, true);
+      runSearch(label);
       if (input) input.focus();
     };
     chips.appendChild(b);
@@ -436,8 +437,11 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
     // category name, instead of a heading plus a list of one
     if (g.items.length === 1) return renderItem(g.items[0], ts, true);
 
-    var html = '<li class="rp-group"><div class="rp-head">' +
-      '<button class="rp-toggle" type="button" aria-expanded="true"' +
+    var folded = isFolded(g.d.u);
+    var html = '<li class="rp-group' + (folded ? ' collapsed' : '') +
+      '" data-doc="' + esc(g.d.u) + '"><div class="rp-head">' +
+      '<button class="rp-toggle" type="button" aria-expanded="' +
+      (folded ? 'false' : 'true') + '"' +
       ' aria-label="' + rpT('search.collapse') + '" title="' + rpT('search.toggle') + '">' +
       '<svg viewBox="0 0 16 9" aria-hidden="true" focusable="false">' +
       '<path d="M2.7 2.6H13.3L8 6.6Z"></path></svg></button>' +
@@ -489,6 +493,50 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
 
   var lastQuery = null;
 
+  function foldKey() {
+    return 'rp-search-fold:' + DOC_ID + ':' + (lastQuery || '').trim();
+  }
+  function foldedList() {
+    try {
+      var a = JSON.parse(sessionStorage.getItem(foldKey()) || '[]');
+      return Object.prototype.toString.call(a) === '[object Array]' ? a : [];
+    } catch (e) { return []; }
+  }
+  function isFolded(u) { return foldedList().indexOf(u) >= 0; }
+  function setFolded(u, folded) {
+    var a = foldedList().filter(function (x) { return x !== u; });
+    if (folded) a.push(u);
+    try { sessionStorage.setItem(foldKey(), JSON.stringify(a)); } catch (e) { }
+  }
+
+  function syncHost(push) {
+    if (!(window.chrome && window.chrome.webview)) return;
+    try {
+      window.chrome.webview.postMessage(
+        'rp-search-url\n' + location.href + '\n' + (push ? '1' : '0'));
+    } catch (e) { }
+  }
+
+  function commit(q) {
+    q = (q || '').trim();
+    if (!q) return;
+    try {
+      var url = new URL(location.href);
+      url.searchParams.set('q', q);
+      history.pushState({ q: q }, '', url);
+    } catch (e) { }
+    syncHost(true);
+    if (window.__rpRememberSearch) window.__rpRememberSearch(q);
+  }
+
+  // only an explicit action (Enter, the search form, a chip, a recent-search
+  // item) runs a query; typing alone leaves the current results untouched
+  function runSearch(q, syncInput) {
+    update(q, syncInput !== false);
+    commit(q);
+  }
+  window.__rpRunSearch = runSearch;
+
   function update(q, syncInput) {
     if (syncInput) {
       if (input && input.value !== q) input.value = q;
@@ -506,6 +554,9 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
       if (q.trim()) url.searchParams.set('q', q.trim()); else url.searchParams.delete('q');
       history.replaceState(null, '', url);
     } catch (e) { /* file:// may refuse history updates */ }
+
+    // keep the host tab's URL in step with the query that is actually shown
+    syncHost(false);
 
     // keep the tab's label in step with the query
     if (window.chrome && window.chrome.webview) {
@@ -585,9 +636,11 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
     if (!items.length) return;
     var a = items[Math.max(0, sel)].querySelector('a[data-tab]');
     if (!a) return;
+    commit(lastQuery);
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.postMessage(
-        'rp-open-tab\n' + a.getAttribute('data-tab') + '\n' + a.href);
+        'rp-open-tab\n' + a.getAttribute('data-tab') + '\n' + a.href +
+        '\n' + location.href);
       return;
     }
     location.href = a.getAttribute('href');
@@ -602,20 +655,25 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
     else if (e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(timer);
-      update(e.target.value, true);
-      if (sel >= 0) openSel();
+      if (e.target.value !== lastQuery) {
+        runSearch(e.target.value);
+      } else if (sel >= 0) {
+        openSel();
+      } else {
+        commit(lastQuery);
+      }
     } else if (e.key === 'Escape') {
+      // clearing the box is not a search: keep the current results until
+      // the next Enter
       clearTimeout(timer);
-      update('', true);
+      e.target.value = '';
     }
   }
 
   function bindInput(el) {
     if (!el) return;
-    el.addEventListener('input', function () {
-      clearTimeout(timer);
-      timer = setTimeout(function () { update(el.value, true); }, 80);
-    });
+    // no input listener: typing must not change the results, the URL, the
+    // tab title or the recent-search list
     el.addEventListener('keydown', onKey);
   }
   bindInput(input);
@@ -624,7 +682,10 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
   if (form) {
     form.addEventListener('submit', function (e) {
       e.preventDefault();
-      if (input) { clearTimeout(timer); update(input.value, true); }
+      if (input) {
+        clearTimeout(timer);
+        runSearch(input.value);
+      }
     });
   }
   document.addEventListener('keydown', function (e) {
@@ -645,6 +706,8 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
       if (!group) return;
       var folded = group.classList.toggle('collapsed');
       btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+      var doc = group.getAttribute('data-doc');
+      if (doc) setFolded(doc, folded);
       return;
     }
     // the desktop shell opens a result in a tab of its own, labelled with the
@@ -653,8 +716,10 @@ html[data-theme="dark"] .rp-chips button { color: #8ec8ea; background: #1d2c38; 
     if (!a) return;
     if (!(window.chrome && window.chrome.webview)) return;
     ev.preventDefault();
+    commit(lastQuery);
     window.chrome.webview.postMessage(
-      'rp-open-tab\n' + a.getAttribute('data-tab') + '\n' + a.href);
+      'rp-open-tab\n' + a.getAttribute('data-tab') + '\n' + a.href +
+      '\n' + location.href);
   });
 
   var initial = new URLSearchParams(location.search).get('q') || '';

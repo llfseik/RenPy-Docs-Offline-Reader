@@ -14,6 +14,16 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace RenPyDocs
 {
+    // What the hidden browser read from the live site. Parsing stays in
+    // Program.cs so the plain-HTTP path and the browser path use exactly the
+    // same version / build-time rules.
+    public class BrowserSiteInfo
+    {
+        public string Html = "";
+        public string LastModified = "";
+        public string OptionsJs = "";
+    }
+
     // Downloads the live docs with a hidden WebView2 (it is the only thing that
     // can pass the site's WAF challenge), rebuilds the mirror with the bundled
     // Python builder, then swaps it in after keeping the old copy as site.bak.
@@ -42,6 +52,10 @@ namespace RenPyDocs
 
         private Form host;
         private WebView2 web;
+        // The download worker and the update probe must not fight over one
+        // WebView2 user-data folder: a download can be running while the user
+        // presses "check for updates".
+        private string profileDir = "WebView2-worker";
 
         public SiteUpdater(string appRoot, Action<string, int> report,
                            CancellationToken token = default(CancellationToken),
@@ -206,22 +220,70 @@ namespace RenPyDocs
         }
 
         // Used by the version check when plain HTTP is challenged by the WAF:
-        // the hidden browser passes the challenge, then reads the version file.
-        public static async Task<string> ProbeVersionAsync()
+        // the hidden browser passes the challenge, then reads the live index
+        // page and its Last-Modified header. Returns empty fields when the
+        // browser could not read anything; the caller decides whether that is
+        // a connection failure.
+        public static async Task<BrowserSiteInfo> ProbeSiteInfoAsync(
+            string siteUrl, bool interactive, Action<string, int> report)
         {
-            SiteUpdater probe = new SiteUpdater(AppDomain.CurrentDomain.BaseDirectory, (m, p) => { });
+            BrowserSiteInfo info = new BrowserSiteInfo();
+            SiteUpdater probe = new SiteUpdater(
+                AppDomain.CurrentDomain.BaseDirectory, "zh-CN", siteUrl, report);
+            probe.profileDir = "WebView2-probe";
+            probe.Interactive = interactive;
             try
             {
                 probe.OpenHiddenBrowser();
                 await probe.LoadRemoteAsync();
-                string js = await probe.FetchTextAsync(probe.rootPath + "_static/documentation_options.js");
-                Match m = Regex.Match(js ?? "", "VERSION\\s*:\\s*'([^']+)'");
-                return m.Success ? m.Groups[1].Value : "";
+
+                string meta = await probe.FetchMetaRetryAsync("index.html");
+                int cut = meta.IndexOf('\u0002');
+                if (cut >= 0)
+                {
+                    info.LastModified = meta.Substring(0, cut).Trim();
+                    info.Html = meta.Substring(cut + 1);
+                }
+                else
+                {
+                    info.Html = meta;
+                }
+
+                // doc.renpy.cn's options file is years stale; only the sidebar
+                // line on its index page is trustworthy. Other sites keep an
+                // accurate options file, so read it as a second source.
+                if (siteUrl.IndexOf("doc.renpy.cn", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    try
+                    {
+                        info.OptionsJs = await probe.FetchTextAsync(
+                            "_static/documentation_options.js") ?? "";
+                    }
+                    catch (Exception ex)
+                    {
+                        Logs.Write("probe: options file failed: " + ex.Message);
+                    }
+                }
+
+                Logs.Write("probe: browser ok html=" + info.Html.Length +
+                           " last-modified=" + info.LastModified);
+                return info;
             }
             finally
             {
                 probe.CloseHiddenBrowser();
             }
+        }
+
+        // Kept for the "--check" diagnostic: the version the live site shows.
+        public static async Task<string> ProbeVersionAsync()
+        {
+            BrowserSiteInfo info = await ProbeSiteInfoAsync(ZhRoot, false, null);
+            Match m = Regex.Match(info.Html ?? "",
+                @"(\d+\.\d+\.\d+)[^<]{0,12}(?:说明文档首页|說明文件首頁)");
+            if (m.Success) return m.Groups[1].Value;
+            m = Regex.Match(info.OptionsJs ?? "", "VERSION\\s*:\\s*'([^']+)'");
+            return m.Success ? m.Groups[1].Value : "";
         }
 
         // ------------------------------------------------------------ browser
@@ -248,9 +310,16 @@ namespace RenPyDocs
             host.Show();
         }
 
+        // The site's WAF now sometimes answers a browser with a captcha that
+        // only a person can tick. When this is set, the hidden window is
+        // brought on screen for the user to finish it; the cookie stays in the
+        // browser profile, so later checks/downloads pass without asking.
+        public bool Interactive { get; set; }
+        private bool verificationShown;
+
         private async Task LoadRemoteAsync()
         {
-            string profile = Path.Combine(AppPaths.DataDir, "WebView2-worker");
+            string profile = Path.Combine(AppPaths.DataDir, profileDir);
             Directory.CreateDirectory(profile);
 
             CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, profile, null);
@@ -261,15 +330,20 @@ namespace RenPyDocs
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Navigate(baseUrl);
 
-            // wait for the WAF challenge to finish (page title becomes the docs')
-            for (int i = 0; i < 60; i++)
+            bool captcha = false;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+            for (int i = 0; ; i++)
             {
                 await Task.Delay(500);
+
                 string title = "";
+                string body = "";
                 try
                 {
-                    string raw = await core.ExecuteScriptAsync("document.title");
-                    title = DecodeJsString(raw);
+                    title = DecodeJsString(await core.ExecuteScriptAsync("document.title"));
+                    if (i % 2 == 0)
+                        body = DecodeJsString(await core.ExecuteScriptAsync(
+                            "document.body?document.body.innerText.slice(0,400):''"));
                 }
                 catch (Exception) { }
 
@@ -278,14 +352,105 @@ namespace RenPyDocs
                 if (flat.Length > 0 && flat.IndexOf("Ren'Py", StringComparison.Ordinal) >= 0
                     && title.IndexOf("安全检测", StringComparison.Ordinal) < 0)
                 {
+                    HideVerificationWindow();
                     await core.ExecuteScriptAsync(InjectHelper());
                     return;
                 }
+
+                if (!captcha && LooksLikeCaptcha(title, body))
+                {
+                    captcha = true;
+                    Logs.Write("probe: site wants a captcha");
+                    if (!Interactive)
+                        throw new Exception(Lang.T(
+                            "文档站要求人工完成一次验证，请在应用内手动检查更新。",
+                            "文件站要求人工完成一次驗證，請在應用程式內手動檢查更新。",
+                            "The docs site wants a person to pass its check. Run the update check in the app.",
+                            "ドキュメントサイトで本人確認が必要です。アプリ内で更新を確認してください。"));
+                    if (report != null)
+                        report(Lang.T("文档站要求验证，请在弹出窗口中勾选…",
+                                      "文件站要求驗證，請在彈出視窗中勾選…",
+                                      "The docs site needs a quick check — tick the box in the window…",
+                                      "サイトの確認が必要です。開いたウィンドウでチェックしてください…"), 30);
+                    ShowVerificationWindow();
+                    deadline = DateTime.UtcNow.AddSeconds(240);
+                }
+
+                if (DateTime.UtcNow > deadline || host == null || host.IsDisposed)
+                {
+                    HideVerificationWindow();
+                    throw new Exception(captcha
+                        ? Lang.T("文档站验证没有完成，请重试。",
+                                 "文件站驗證沒有完成，請重試。",
+                                 "The docs site check was not completed. Please try again.",
+                                 "サイトの確認が完了しませんでした。もう一度お試しください。")
+                        : Lang.T("无法通过文档站的访问校验（30 秒超时）。",
+                                 "無法通過文件站的存取驗證（30 秒逾時）。",
+                                 "Could not pass the docs site's browser check (30 s timeout).",
+                                 "ドキュメントサイトの確認を通過できませんでした（30 秒でタイムアウト）。"));
+                }
             }
-            throw new Exception(Lang.T("无法通过文档站的访问校验（30 秒超时）。",
-                                       "無法通過文件站的存取驗證（30 秒逾時）。",
-                                       "Could not pass the docs site's browser check (30 s timeout).",
-                                       "ドキュメントサイトの確認を通過できませんでした（30 秒でタイムアウト）。"));
+        }
+
+        // A captcha page cannot be passed by the hidden window: bring it on
+        // screen, with a title bar and above other windows, until the user is
+        // through. Afterwards it goes back off screen.
+        private void ShowVerificationWindow()
+        {
+            if (verificationShown || host == null || host.IsDisposed) return;
+            verificationShown = true;
+            try
+            {
+                Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                int w = Math.Min(1000, Math.Max(480, area.Width - 120));
+                int h = Math.Min(760, Math.Max(420, area.Height - 120));
+                host.FormBorderStyle = FormBorderStyle.Sizable;
+                host.ShowInTaskbar = true;
+                host.Text = Lang.T("文档站验证", "文件站驗證",
+                                   "Docs site verification", "ドキュメントサイトの確認");
+                host.Bounds = new Rectangle(area.X + (area.Width - w) / 2,
+                                            area.Y + (area.Height - h) / 2, w, h);
+                host.TopMost = true;
+                host.Show();
+                host.Activate();
+                host.BringToFront();
+            }
+            catch (Exception) { }
+        }
+
+        private void HideVerificationWindow()
+        {
+            if (!verificationShown || host == null || host.IsDisposed) return;
+            verificationShown = false;
+            try
+            {
+                host.TopMost = false;
+                host.ShowInTaskbar = false;
+                host.FormBorderStyle = FormBorderStyle.None;
+                host.Bounds = new Rectangle(-32000, -32000, 1200, 900);
+            }
+            catch (Exception) { }
+        }
+
+        private static bool LooksLikeCaptcha(string title, string body)
+        {
+            if (title != null)
+            {
+                if (title.IndexOf("Security Verification", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                if (title.IndexOf("安全验证", StringComparison.Ordinal) >= 0 ||
+                    title.IndexOf("安全检测", StringComparison.Ordinal) >= 0)
+                    return true;
+            }
+            if (body != null)
+            {
+                if (body.IndexOf("请勾选下方复选框", StringComparison.Ordinal) >= 0 ||
+                    body.IndexOf("Please check the box", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                if (body.IndexOf("Protected by Tencent Cloud EdgeOne", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
         }
 
         private static string DecodeJsString(string raw)
@@ -306,7 +471,12 @@ namespace RenPyDocs
                 "if(b64){var buf=new Uint8Array(await r.arrayBuffer());var s='';" +
                 "for(var i=0;i<buf.length;i+=0x8000){s+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000));}" +
                 "return send('B',btoa(s));}" +
-                "return send('T',await r.text());}catch(e){send('X',String(e));}};'ok'";
+                "return send('T',await r.text());}catch(e){send('X',String(e));}};" +
+                "window.__rpFetchMeta=async function(id,url){function send(k,d){chrome.webview.postMessage(id+'\\u0001'+k+'\\u0001'+d);}" +
+                "try{var r=await fetch(url,{credentials:'include',cache:'no-store'});" +
+                "if(!r.ok){return send('E',String(r.status));}" +
+                "var t=await r.text();var lm=r.headers.get('last-modified')||'';" +
+                "return send('M',lm+'\\u0002'+t);}catch(e){send('X',String(e));}};'ok'";
         }
 
         private void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -364,6 +534,70 @@ namespace RenPyDocs
             return await tcs.Task;
         }
 
+        // Like FetchAsync, but also returns the response's Last-Modified header.
+        // The message payload is "M" + last-modified + \u0002 + body.
+        private async Task<string> FetchMetaAsync(string path, int timeoutMs)
+        {
+            string probe = await web.CoreWebView2.ExecuteScriptAsync("typeof window.__rpFetchMeta");
+            if (probe.IndexOf("function", StringComparison.Ordinal) < 0)
+                await web.CoreWebView2.ExecuteScriptAsync(InjectHelper());
+
+            string id = (++seq).ToString();
+            TaskCompletionSource<string> tcs = new TaskCompletionSource<string>();
+            pending[id] = tcs;
+
+            string js = "__rpFetchMeta(" + JsString(id) + "," + JsString(path) + ")";
+            await web.CoreWebView2.ExecuteScriptAsync(js);
+
+            Task finished = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
+            pending.Remove(id);
+            if (finished != tcs.Task)
+            {
+                Logs.Write("probe timeout（" + timeoutMs + "ms）：" + path);
+                throw new Exception(Lang.T("读取超时：", "讀取逾時：",
+                                            "Reading timed out: ",
+                                            "読み取りがタイムアウトしました：") + path);
+            }
+
+            string result = await tcs.Task;
+            if (string.IsNullOrEmpty(result))
+                throw new Exception("Empty browser response.");
+            if (result[0] == 'E')
+            {
+                throw new Exception(Lang.T("文档站返回错误：", "文件站傳回錯誤：",
+                                           "The docs site returned an error: ",
+                                           "ドキュメントサイトがエラーを返しました：") +
+                                    result.Substring(1));
+            }
+            if (result[0] == 'X')
+                throw new Exception("Browser fetch failed: " + result.Substring(1));
+            if (result[0] != 'M')
+                throw new Exception("Unexpected browser response.");
+            return result.Substring(1);
+        }
+
+        private async Task<string> FetchMetaRetryAsync(string path)
+        {
+            Exception last = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    return await FetchMetaAsync(path, 30000);
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    Logs.Write("probe: meta attempt " + (attempt + 1) +
+                               " failed: " + ex.Message);
+                }
+
+                if (attempt < 2) await Task.Delay(800 + attempt * 800);
+            }
+            throw new Exception(last != null ? last.Message : "No browser response.",
+                                last);
+        }
+
         private static string JsString(string s)
         {
             return "'" + s.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
@@ -389,7 +623,19 @@ namespace RenPyDocs
         private async Task<string> FetchTextAsync(string path)
         {
             string r = await FetchRetryAsync(path, false);
-            return r == null ? null : r.Substring(1);
+            if (r == null) return null;
+            string text = r.Substring(1);
+
+            // the cookie can expire in the middle of a long download; a
+            // captcha page must never be written into the mirror as a page
+            if (LooksLikeCaptcha("", text) ||
+                (text.TrimStart().StartsWith("<script>", StringComparison.Ordinal) &&
+                 text.IndexOf("_0x", StringComparison.Ordinal) >= 0))
+                throw new Exception(Lang.T("文档站要求重新验证，请重新更新一次。",
+                                           "文件站要求重新驗證，請重新更新一次。",
+                                           "The docs site wants another verification. Please start the download again.",
+                                           "サイトの再確認が必要です。もう一度ダウンロードしてください。"));
+            return text;
         }
 
         private async Task<byte[]> FetchBytesAsync(string path)
